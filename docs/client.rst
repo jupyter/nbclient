@@ -216,7 +216,23 @@ You can pass more than one notebook as well.::
 
     jupyter execute notebook.ipynb notebook2.ipynb
 
-By default, notebook errors will be raised and printed into the terminal. You can suppress them by passing the ``--allow-errors`` flag.::
+By default, a cell error stops execution, prints the traceback and makes
+``jupyter execute`` exit with a nonzero status. A shell script can use that
+status to report a failure and pass it back to its caller:
+
+.. code-block:: shell
+
+    notebook=notebook.ipynb
+    if jupyter execute "$notebook"; then
+        printf 'Executed %s\n' "$notebook"
+    else
+        status=$?
+        printf 'Execution failed for %s (exit %s)\n' "$notebook" "$status" >&2
+        exit "$status"
+    fi
+
+Use ``--allow-errors`` when cells are expected to fail and execution should
+continue. Those cell errors will not cause a nonzero exit status on their own.::
 
     jupyter execute notebook.ipynb --allow-errors
 
