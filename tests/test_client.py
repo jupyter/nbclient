@@ -989,6 +989,13 @@ while True: continue
 class TestRunCell(NBClientTestsBase):
     """Contains test functions for NotebookClient.execute_cell"""
 
+    def test_execute_cell_without_kernel(self):
+        notebook = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("1 + 1")])
+        client = NotebookClient(notebook)
+
+        with pytest.raises(RuntimeError, match=r"No active kernel client.*setup_kernel\(\)"):
+            client.execute_cell(notebook.cells[0], 0)
+
     @prepare_cell_mocks()
     def test_idle_message(self, executor, cell_mock, message_mock):
         executor.execute_cell(cell_mock, 0)
