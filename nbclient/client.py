@@ -927,7 +927,10 @@ class NotebookClient(LoggingConfigurable):
         """
         Executes a single code cell.
 
-        To execute all cells see :meth:`execute`.
+        Start a kernel before calling this method. Use
+        ``with client.setup_kernel():`` around calls to :meth:`execute_cell`,
+        or ``async with client.async_setup_kernel():`` around awaits of this
+        method. To execute all cells see :meth:`execute`.
 
         Parameters
         ----------
@@ -948,6 +951,8 @@ class NotebookClient(LoggingConfigurable):
 
         Raises
         ------
+        RuntimeError
+            If there is no active kernel client.
         CellExecutionError
             If execution failed and should raise an exception, this will be raised
             with defaults about the failure.
@@ -957,7 +962,12 @@ class NotebookClient(LoggingConfigurable):
         cell : NotebookNode
             The cell which was just processed.
         """
-        assert self.kc is not None
+        if self.kc is None:
+            msg = (
+                "No active kernel client. Use setup_kernel() for execute_cell() "
+                "or async_setup_kernel() for async_execute_cell()."
+            )
+            raise RuntimeError(msg)
 
         await run_hook(self.on_cell_start, cell=cell, cell_index=cell_index)
 
