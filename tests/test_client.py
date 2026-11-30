@@ -508,6 +508,26 @@ def test_execution_timing():
     assert status_idle - cell_end < delta
 
 
+def test_load_replaces_cell_source_without_executing_it(tmp_path):
+    script = "loaded_value = 42\n"
+    (tmp_path / "example.py").write_text(script, encoding="utf-8")
+    insert = 'get_ipython().set_next_input("added = True", replace=False)'
+    nb = nbformat.v4.new_notebook(
+        cells=[
+            nbformat.v4.new_code_cell("%load example.py"),
+            nbformat.v4.new_code_cell(insert),
+            nbformat.v4.new_code_cell("'loaded_value' in globals()"),
+        ]
+    )
+    result = NotebookClient(nb, kernel_name="python3").execute(cwd=str(tmp_path))
+
+    loaded, unchanged, check = result.cells
+    assert loaded.source.endswith(script)
+    assert loaded.outputs == []
+    assert unchanged.source == insert
+    assert check.outputs[0].data["text/plain"] == "False"
+
+
 def test_synchronous_setup_kernel():
     nb = nbformat.v4.new_notebook()
     executor = NotebookClient(nb)

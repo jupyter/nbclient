@@ -57,7 +57,8 @@ in which folder to execute the notebook.
 Hopefully, we will not get any errors during the notebook execution
 (see the last section for error handling). This notebook will
 now have its cell outputs populated with the result of running
-each cell.
+each cell. If a cell uses IPython's ``%load`` magic, its source is replaced
+with the loaded code. That code runs the next time you execute the cell.
 
 **Save**: Finally, save the resulting notebook with::
 

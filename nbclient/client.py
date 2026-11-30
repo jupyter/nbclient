@@ -1018,6 +1018,12 @@ class NotebookClient(LoggingConfigurable):
 
         if execution_count:
             cell["execution_count"] = execution_count
+        match exec_reply:
+            case {"content": {"status": "ok", "payload": list(payloads)}}:
+                for payload in payloads:
+                    match payload:
+                        case {"source": "set_next_input", "replace": True, "text": str() as text}:
+                            cell.source = text
         await run_hook(
             self.on_cell_executed, cell=cell, cell_index=cell_index, execute_reply=exec_reply
         )
