@@ -168,6 +168,15 @@ In case of errors, however, an additional message is printed and the
 ``CellExecutionError`` is raised. The message directs the user to
 the saved notebook for further inspection.
 
+Allow errors in a tagged cell
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+To allow an exception in one code cell, add ``"raises-exception"`` to its
+metadata tags, for example ``{"tags": ["raises-exception"]}``. NBClient
+records the error output and continues with the next cell. With the default
+settings, an error in an untagged cell still stops execution.
+
+Set ``force_raise_errors=True`` to stop on errors even in tagged cells.
+
 Execute and save all errors
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 As a last scenario, it is sometimes useful to execute notebooks which raise
