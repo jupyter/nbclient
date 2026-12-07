@@ -32,7 +32,7 @@ from .output_widget import OutputWidget
 from .util import ensure_async, run_hook, run_sync
 
 _RGX_CARRIAGERETURN = re.compile(r".*\r(?=[^\n])")
-_RGX_BACKSPACE = re.compile(r"[^\n]\b")
+_RGX_BACKSPACE = re.compile(r"[^\n\x08]\x08")
 
 # mypy: disable-error-code="no-untyped-call"
 
@@ -1037,13 +1037,12 @@ class NotebookClient(LoggingConfigurable):
 
             # process \r and \b characters
             for output in streams.values():
-                old = output["text"]
-                while len(output["text"]) < len(old):
-                    old = output["text"]
-                    # Cancel out anything-but-newline followed by backspace
-                    output["text"] = _RGX_BACKSPACE.sub("", output["text"])
+                text = output["text"]
+                # Removing one pair can make a preceding character adjacent to a backspace.
+                while (cleaned := _RGX_BACKSPACE.sub("", text)) != text:
+                    text = cleaned
                 # Replace all carriage returns not followed by newline
-                output["text"] = _RGX_CARRIAGERETURN.sub("", output["text"])
+                output["text"] = _RGX_CARRIAGERETURN.sub("", text)
 
             # We also want to ensure stdout and stderr are always in the same consecutive order,
             # because they are asynchronous, so order isn't guaranteed.
