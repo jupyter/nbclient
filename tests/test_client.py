@@ -1910,3 +1910,23 @@ class TestRunCell(NBClientTestsBase):
             {"output_type": "stream", "name": "stdout", "text": "foo1foo2"},
             {"output_type": "stream", "name": "stderr", "text": "bar1bar2"},
         ]
+
+    @prepare_cell_mocks(
+        {
+            "msg_type": "stream",
+            "header": {"msg_type": "stream"},
+            "content": {"name": "stdout", "text": "keep ABC"},
+        },
+        {
+            "msg_type": "stream",
+            "header": {"msg_type": "stream"},
+            "content": {"name": "stdout", "text": "\b\b!\nnext\r\n"},
+        },
+    )
+    def test_coalesce_streams_applies_backspaces(self, executor, cell_mock, message_mock):
+        executor.coalesce_streams = True
+        executor.execute_cell(cell_mock, 0)
+
+        assert cell_mock.outputs == [
+            {"output_type": "stream", "name": "stdout", "text": "keep A!\nnext\r\n"},
+        ]
