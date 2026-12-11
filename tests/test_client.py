@@ -1910,3 +1910,71 @@ class TestRunCell(NBClientTestsBase):
             {"output_type": "stream", "name": "stdout", "text": "foo1foo2"},
             {"output_type": "stream", "name": "stderr", "text": "bar1bar2"},
         ]
+
+
+def test_wait_for_reply_accepts_future():
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    expected_reply = {"parent_header": {"msg_id": "fake_id"}, "content": {"status": "ok"}}
+    executor.kc = MagicMock(
+        shell_channel=MagicMock(
+            get_msg=MagicMock(
+                side_effect=[
+                    make_future({"parent_header": {"msg_id": "other_id"}, "content": {}}),
+                    make_future(expected_reply),
+                    Empty(),
+                ]
+            )
+        ),
+        is_alive=MagicMock(return_value=make_future(False)),
+    )
+
+    assert executor.wait_for_reply(make_future("fake_id")) == expected_reply
+
+
+def test_wait_for_reply_accepts_coroutine():
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    expected_reply = {"parent_header": {"msg_id": "fake_id"}, "content": {"status": "ok"}}
+    executor.kc = MagicMock(
+        shell_channel=MagicMock(
+            get_msg=MagicMock(side_effect=[make_future(expected_reply), Empty()])
+        ),
+        is_alive=MagicMock(return_value=make_future(False)),
+    )
+
+    async def get_msg_id() -> str:
+        return "fake_id"
+
+    assert executor.wait_for_reply(get_msg_id()) == expected_reply
+
+
+@pytest.mark.asyncio
+async def test_async_wait_for_reply_accepts_awaitables():
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    expected_reply = {"parent_header": {"msg_id": "fake_id"}, "content": {"status": "ok"}}
+    executor.kc = MagicMock(
+        shell_channel=MagicMock(
+            get_msg=MagicMock(
+                side_effect=[
+                    make_future(expected_reply),
+                    make_future(expected_reply),
+                    make_future(expected_reply),
+                    Empty(),
+                ]
+            )
+        ),
+        is_alive=MagicMock(return_value=make_future(False)),
+    )
+
+    loop = asyncio.get_running_loop()
+    pending_future: asyncio.Future[str] = loop.create_future()
+    loop.call_soon(pending_future.set_result, "fake_id")
+
+    async def get_msg_id() -> str:
+        return "fake_id"
+
+    assert await executor.async_wait_for_reply(pending_future) == expected_reply
+    assert await executor.async_wait_for_reply(get_msg_id()) == expected_reply
+    assert await executor.async_wait_for_reply("fake_id") == expected_reply
