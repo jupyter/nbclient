@@ -9,6 +9,7 @@ import datetime
 import re
 import signal
 import typing as t
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager, contextmanager
 from queue import Empty
 from textwrap import dedent
@@ -864,10 +865,11 @@ class NotebookClient(LoggingConfigurable):
             raise DeadKernelError("Kernel died")
 
     async def async_wait_for_reply(
-        self, msg_id: str, cell: NotebookNode | None = None
+        self, msg_id: str | Awaitable[str], cell: NotebookNode | None = None
     ) -> dict[str, t.Any] | None:
         """Wait for a message reply."""
         assert self.kc is not None
+        resolved_msg_id: str = await ensure_async(msg_id)
         # wait for finish, with timeout
         timeout = self._get_timeout(cell)
         cummulative_time = 0
@@ -883,7 +885,7 @@ class NotebookClient(LoggingConfigurable):
                     await self._async_handle_timeout(timeout, cell)
                     break
             else:
-                if msg["parent_header"].get("msg_id") == msg_id:
+                if msg["parent_header"].get("msg_id") == resolved_msg_id:
                     return msg
         return None
 
