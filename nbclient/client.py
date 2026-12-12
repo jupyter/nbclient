@@ -851,11 +851,11 @@ class NotebookClient(LoggingConfigurable):
                 execute_reply = {"content": {**self.error_on_timeout, "status": "error"}}
                 return execute_reply
             return None
-        else:
-            assert cell is not None
-            raise CellTimeoutError.error_from_timeout_and_cell(
-                "Cell execution timed out", timeout, cell
-            )
+        if cell is None:
+            raise TimeoutError(f"Timed out waiting for a kernel reply after {timeout} seconds.")
+        raise CellTimeoutError.error_from_timeout_and_cell(
+            "Cell execution timed out", timeout, cell
+        )
 
     async def _async_check_alive(self) -> None:
         assert self.kc is not None
