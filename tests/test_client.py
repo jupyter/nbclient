@@ -690,6 +690,17 @@ while True: continue
             assert info_msg is not None
             assert "name" in info_msg["content"]["language_info"]
 
+    def test_wait_for_reply_timeout_without_cell(self):
+        executor = NotebookClient(
+            nbformat.v4.new_notebook(), kernel_name="python", timeout=1, shell_timeout_interval=1
+        )
+        executor.kc = MagicMock(
+            shell_channel=MagicMock(get_msg=MagicMock(side_effect=Empty)),
+            is_alive=MagicMock(return_value=True),
+        )
+        with pytest.raises(TimeoutError, match="kernel reply"):
+            executor.wait_for_reply("unmatched-message-id")
+
     @pytest.mark.flaky
     def test_kernel_death_after_timeout(self):
         """Check that an error is raised when the kernel is_alive is false after a cell timed out"""
