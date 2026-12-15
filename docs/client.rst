@@ -77,11 +77,10 @@ class attributes.
 
 Let's now discuss in more detail the two traitlets we used.
 
-The ``timeout`` traitlet defines the maximum time (in seconds) each notebook
-cell is allowed to run, if the execution takes longer an exception will be
-raised. The default is ``None``, which means there is no execution time limit.
-Set ``timeout`` to a positive number to limit execution time per cell, or use
-``None`` or ``-1`` to disable the timeout.
+The ``timeout`` traitlet sets a per-cell time limit in seconds. Set it to a
+positive integer, as in ``timeout=600`` above. Use ``None`` (the default) or
+``-1`` for no limit. By default, ``NotebookClient`` raises ``CellTimeoutError``
+if a cell exceeds the limit.
 
 The second traitlet, ``kernel_name``, allows specifying the name of the kernel
 to be used for the execution. By default, the kernel name is obtained from the
