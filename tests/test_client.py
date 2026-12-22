@@ -7,6 +7,7 @@ import datetime
 import functools
 import os
 import re
+import signal
 import sys
 import threading
 import warnings
@@ -22,7 +23,8 @@ import xmltodict
 from jupyter_client._version import version_info
 from jupyter_client.client import KernelClient
 from jupyter_client.kernelspec import KernelSpecManager
-from jupyter_client.manager import KernelManager
+from jupyter_client.manager import AsyncKernelManager, KernelManager
+from jupyter_client.provisioning import LocalProvisioner
 from nbconvert.filters import strip_ansi
 from nbformat import NotebookNode
 from testpath import modified_env
@@ -30,6 +32,7 @@ from traitlets import TraitError
 
 from nbclient import NotebookClient, execute
 from nbclient.exceptions import CellExecutionError
+from nbclient.util import ensure_async, run_sync
 
 from .base import NBClientTestsBase
 
@@ -586,6 +589,864 @@ def test_start_new_kernel_client_cleans_up_kernel_on_failure():
     assert executor.kc is None
     assert executor.km is None
     assert not km.has_kernel  # type:ignore[unreachable]
+
+
+async def _kernel_is_alive(km):
+    return await ensure_async(km.is_alive())
+
+
+def _kill_kernel(km):
+    async def kill():
+        if km is not None and km.has_kernel and await ensure_async(km.is_alive()):
+            await ensure_async(km.shutdown_kernel(now=True))
+        if km is not None:
+            await ensure_async(km.cleanup_resources())
+
+    run_sync(kill)()
+
+
+def _failing_start_hook(seen, error):
+    def on_notebook_start(**kwargs):
+        seen["km"] = seen["executor"].km
+        seen["kc"] = seen["executor"].kc
+        raise error
+
+    return on_notebook_start
+
+
+def test_start_hook_failure_cleans_up_owned_kernel():
+    """An exception from on_notebook_start must not leave an owned kernel running."""
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    error = ValueError("start hook failed")
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, error)
+    try:
+        with pytest.raises(ValueError) as err:
+            executor.execute()
+        assert err.value is error
+        assert seen["km"] is not None
+        assert not run_sync(_kernel_is_alive)(seen["km"])
+        assert executor.kc is None
+        assert executor.km is None
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def test_start_hook_failure_is_not_reported_as_notebook_hooks():
+    """A failed start runs no completion hooks and calls the start hook once."""
+    nb = nbformat.v4.new_notebook()
+    executor, hooks = get_executor_with_hooks(nb=nb)
+    seen: dict[str, Any] = {"executor": executor}
+    hooks["on_notebook_start"].side_effect = _failing_start_hook(seen, ValueError("x"))
+    try:
+        with pytest.raises(ValueError):
+            executor.execute()
+        hooks["on_notebook_start"].assert_called_once()
+        hooks["on_notebook_complete"].assert_not_called()
+        hooks["on_notebook_error"].assert_not_called()
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def test_start_hook_failure_unregisters_exit_handlers(monkeypatch):
+    import atexit
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, ValueError("x"))
+    try:
+        with pytest.raises(ValueError):
+            executor.execute()
+        assert len(registered) == 1
+        assert unregistered == registered
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def test_start_hook_failure_preserves_error_when_cleanup_fails():
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    error = ValueError("start hook failed")
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, error)
+
+    async def broken_cleanup():
+        raise OSError("cleanup failed")
+
+    original_cleanup = executor._async_cleanup_kernel
+    executor._async_cleanup_kernel = broken_cleanup  # type:ignore[method-assign]
+    try:
+        with pytest.raises(ValueError) as err:
+            executor.execute()
+        assert err.value is error
+    finally:
+        executor._async_cleanup_kernel = original_cleanup  # type:ignore[method-assign]
+        _kill_kernel(seen.get("km"))
+
+
+def test_executor_can_run_again_after_start_hook_failure():
+    nb = nbformat.v4.new_notebook()
+    nb.cells.append(nbformat.v4.new_code_cell("print(42)"))
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, ValueError("x"))
+    try:
+        with pytest.raises(ValueError):
+            executor.execute()
+        failed_km = seen["km"]
+        executor.on_notebook_start = None
+        executor.execute()
+        assert nb.cells[0].outputs[0].text == "42\n"
+        assert not run_sync(_kernel_is_alive)(failed_km)
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def test_start_hook_failure_keeps_borrowed_kernel_running():
+    """A kernel manager the client does not own is left to its owner by default."""
+    nb = nbformat.v4.new_notebook()
+    km = KernelManager()
+    executor = NotebookClient(nb, km=km)
+    error = ValueError("start hook failed")
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, error)
+    try:
+        with pytest.raises(ValueError) as err:
+            executor.execute()
+        assert err.value is error
+        assert km.has_kernel
+        assert km.is_alive()
+        assert executor.km is km
+    finally:
+        if executor.kc is not None:
+            executor.kc.stop_channels()
+        _kill_kernel(km)
+
+
+def test_start_hook_failure_cleans_borrowed_kernel_when_requested():
+    nb = nbformat.v4.new_notebook()
+    km = KernelManager()
+    executor = NotebookClient(nb, km=km)
+    error = ValueError("start hook failed")
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, error)
+    try:
+        with pytest.raises(ValueError) as err:
+            executor.execute(cleanup_kc=True)
+        assert err.value is error
+        assert not km.is_alive()
+        assert executor.kc is None
+    finally:
+        _kill_kernel(km)
+
+
+def test_client_start_failure_cleans_up_once():
+    """The existing cleanup for a failed kernel client must not be repeated."""
+
+    class FakeClient(KernelClient):
+        def start_channels(self, *args, **kwargs) -> None:
+            raise Exception("Any error")
+
+        def stop_channels(self) -> None:
+            pass
+
+    nb = nbformat.v4.new_notebook()
+    km = KernelManager()
+    km.client_factory = FakeClient
+    executor = NotebookClient(nb, km=km)
+    calls = []
+    original_cleanup = executor._async_cleanup_kernel
+
+    async def counting_cleanup():
+        calls.append(1)
+        await original_cleanup()
+
+    executor._async_cleanup_kernel = counting_cleanup  # type:ignore[method-assign]
+    try:
+        with pytest.raises(Exception, match="Any error"):
+            executor.execute(cleanup_kc=True)
+        assert len(calls) == 1
+        assert not km.has_kernel
+    finally:
+        _kill_kernel(km)
+
+
+def test_kernel_start_failure_preserves_error_and_releases_handlers(monkeypatch):
+    import atexit
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    error = RuntimeError("kernel did not start")
+
+    async def failing_start(**kwargs):
+        raise error
+
+    executor.async_start_new_kernel = failing_start  # type:ignore[method-assign]
+    with pytest.raises(RuntimeError) as err:
+        executor.execute()
+    assert err.value is error
+    assert unregistered == registered
+
+
+def test_cancelling_execution_during_start_hook_cleans_up_owned_kernel(monkeypatch):
+    """Cancelling a task that is starting a notebook is honored and still cleans up."""
+    import atexit
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {}
+
+    async def run():
+        in_hook = asyncio.Event()
+
+        async def on_notebook_start(**kwargs):
+            seen["km"] = executor.km
+            in_hook.set()
+            await asyncio.sleep(3600)
+
+        executor.on_notebook_start = on_notebook_start
+        task = asyncio.ensure_future(executor.async_execute())
+        await asyncio.wait_for(in_hook.wait(), timeout=60)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=60)
+        assert not await _kernel_is_alive(seen["km"])
+
+    try:
+        asyncio.run(run())
+        assert executor.km is None
+        assert executor.kc is None
+        assert unregistered == registered
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def test_cancellation_during_cleanup_after_failed_start_wins(monkeypatch):
+    """A cancellation that arrives while cleaning up propagates in place of the
+    start error, which stays available as its context. The exit handlers are
+    still released."""
+    import atexit
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+    nb = nbformat.v4.new_notebook()
+    executor = NotebookClient(nb)
+    error = ValueError("start hook failed")
+    seen: dict[str, Any] = {"executor": executor}
+    executor.on_notebook_start = _failing_start_hook(seen, error)
+
+    async def run():
+        in_cleanup = asyncio.Event()
+
+        async def slow_cleanup():
+            in_cleanup.set()
+            await asyncio.sleep(3600)
+
+        executor._async_cleanup_kernel = slow_cleanup  # type:ignore[method-assign]
+        task = asyncio.ensure_future(executor.async_execute())
+        await asyncio.wait_for(in_cleanup.wait(), timeout=60)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as err:
+            await asyncio.wait_for(task, timeout=60)
+        return err.value
+
+    try:
+        cancelled = asyncio.run(run())
+        assert cancelled.__context__ is error or error in (
+            cancelled.__context__,
+            getattr(cancelled.__context__, "__context__", None),
+        )
+        assert unregistered == registered
+    finally:
+        _kill_kernel(seen.get("km"))
+
+
+def _fail_start_once(monkeypatch, step, seen):
+    """Make one kernel start raise, before or after the process is launched."""
+    real = getattr(LocalProvisioner, step)
+
+    async def fail_once(self, *args, **kwargs):
+        monkeypatch.setattr(LocalProvisioner, step, real)
+        seen["km"] = self.parent
+        seen["process"] = self.process
+        seen["error"] = OSError("transient start failure")
+        raise seen["error"]
+
+    monkeypatch.setattr(LocalProvisioner, step, fail_once)
+
+
+def _reap(seen):
+    """Stop only the kernel process this test launched."""
+    process = seen.get("process")
+    if process is not None and process.poll() is None:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _answer_notebook():
+    return nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("print(6 * 7)")])
+
+
+@pytest.mark.parametrize("step", ["launch_kernel", "post_launch"])
+def test_executor_can_run_again_after_kernel_start_failure(monkeypatch, step):
+    """A failed start must not leave a manager that cannot start another kernel."""
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {}
+    _fail_start_once(monkeypatch, step, seen)
+    cleanup = executor._async_cleanup_kernel
+    calls = []
+
+    async def counted_cleanup():
+        calls.append(True)
+        await cleanup()
+
+    executor._async_cleanup_kernel = counted_cleanup  # type:ignore[method-assign]
+    try:
+        with pytest.raises(OSError) as err:
+            executor.execute()
+        assert err.value is seen["error"]
+        assert len(calls) == 1
+        assert executor.km is None
+        if step == "post_launch":
+            assert seen["process"].poll() is not None
+        executor.execute()
+        assert nb.cells[0].outputs[0].text == "42\n"
+    finally:
+        _reap(seen)
+
+
+@pytest.mark.parametrize("cleanup_kc", [False, True])
+@pytest.mark.parametrize("step", ["launch_kernel", "post_launch"])
+def test_kernel_start_failure_with_borrowed_manager(monkeypatch, step, cleanup_kc):
+    """A borrowed manager is only shut down and forgotten when asked, as on normal exit."""
+    nb = _answer_notebook()
+    km = KernelManager()
+    executor = NotebookClient(nb, km=km)
+    seen: dict[str, Any] = {}
+    _fail_start_once(monkeypatch, step, seen)
+    launched = step == "post_launch"
+    try:
+        with pytest.raises(OSError):
+            executor.execute(cleanup_kc=cleanup_kc)
+        if cleanup_kc:
+            assert executor.km is None
+            if launched:
+                assert seen["process"].poll() is not None
+        else:
+            assert executor.km is km
+            if launched:
+                assert seen["process"].poll() is None
+            executor.execute()
+            assert nb.cells[0].outputs[0].text == "42\n"
+    finally:
+        if executor.kc is not None:
+            executor.kc.stop_channels()
+        _kill_kernel(km)
+        _reap(seen)
+
+
+@pytest.mark.parametrize("step", ["launch_kernel", "post_launch"])
+def test_reset_kc_after_kernel_start_failure(monkeypatch, step):
+    """With no manager left to reset, reset_kc starts a new one."""
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {}
+    _fail_start_once(monkeypatch, step, seen)
+    try:
+        with pytest.raises(OSError):
+            executor.execute()
+        executor.execute(reset_kc=True)
+        assert nb.cells[0].outputs[0].text == "42\n"
+    finally:
+        _reap(seen)
+
+
+def test_reset_kc_after_successful_execution():
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    executor.execute()
+    executor.execute(reset_kc=True)
+    assert nb.cells[0].outputs[0].text == "42\n"
+
+
+def test_kernel_that_cannot_be_stopped_is_not_forgotten(monkeypatch):
+    """If cleanup fails and the process is still there, keep the manager."""
+    executor = NotebookClient(_answer_notebook())
+    seen: dict[str, Any] = {}
+    _fail_start_once(monkeypatch, "post_launch", seen)
+
+    async def broken_shutdown(self, *args, **kwargs):
+        raise OSError("shutdown failed")
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", broken_shutdown)
+    try:
+        with pytest.raises(OSError) as err:
+            executor.execute()
+        assert err.value is seen["error"]
+        assert executor.km is seen["km"]
+        assert seen["process"].poll() is None
+    finally:
+        _reap(seen)
+
+
+@pytest.fixture
+def kernel_processes(monkeypatch):
+    """Every kernel process launched by the test; any survivor is killed."""
+    processes: list[Any] = []
+    real = LocalProvisioner.launch_kernel
+
+    async def launch_kernel(self, *args, **kwargs):
+        info = await real(self, *args, **kwargs)
+        processes.append(self.process)
+        return info
+
+    monkeypatch.setattr(LocalProvisioner, "launch_kernel", launch_kernel)
+    yield processes
+    for process in _live(processes):
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _live(processes):
+    return [process for process in processes if process.poll() is None]
+
+
+def _fail_shutdown(monkeypatch, error_type=OSError, times=1):
+    """Make kernel shutdown raise, ``fault["remaining"]`` times."""
+    real = AsyncKernelManager.shutdown_kernel
+    fault = {"remaining": times}
+
+    async def shutdown_kernel(self, *args, **kwargs):
+        if fault["remaining"]:
+            fault["remaining"] -= 1
+            raise error_type("shutdown failed")
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", shutdown_kernel)
+    return fault
+
+
+def _fail_first_start(monkeypatch, executor, where):
+    """Fail the first start after the kernel is launched; return the error type."""
+    if where == "post_launch":
+        _fail_start_once(monkeypatch, "post_launch", {})
+        return OSError
+
+    def on_notebook_start(**kwargs):
+        executor.on_notebook_start = None
+        raise ValueError("start hook failed")
+
+    executor.on_notebook_start = on_notebook_start
+    return ValueError
+
+
+@pytest.mark.parametrize("reset_kc", [False, True])
+@pytest.mark.parametrize("where", ["post_launch", "hook"])
+def test_retry_after_failed_start_and_failed_shutdown(
+    monkeypatch, kernel_processes, where, reset_kc
+):
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    error_type = _fail_first_start(monkeypatch, executor, where)
+    _fail_shutdown(monkeypatch)
+
+    with pytest.raises(error_type):
+        executor.execute()
+    # the kernel is still reachable, with what is needed to stop it
+    km = executor.km
+    assert km is not None
+    assert executor.kc is None
+    assert len(_live(kernel_processes)) == 1
+    assert os.path.exists(km.connection_file)
+    assert not km.context.closed
+
+    executor.execute(reset_kc=reset_kc)
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert executor.km is None
+    assert len(kernel_processes) == 2
+    assert not _live(kernel_processes)
+
+
+def test_kernel_that_will_not_stop_blocks_the_next_start(monkeypatch, kernel_processes):
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    _fail_start_once(monkeypatch, "post_launch", {})
+    fault = _fail_shutdown(monkeypatch, times=-1)
+
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute()
+    km = executor.km
+    for reset_kc in (False, True):
+        with pytest.raises(OSError, match="shutdown failed"):
+            executor.execute(reset_kc=reset_kc)
+        assert executor.km is km
+        assert len(kernel_processes) == 1
+        assert _live(kernel_processes)
+        assert os.path.exists(km.connection_file)
+        assert not km.context.closed
+
+    fault["remaining"] = 0
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+def test_failed_release_drops_the_client_with_the_manager(kernel_processes):
+    """A client left behind would be reused against the next manager's kernel."""
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {}
+
+    async def broken_cleanup_resources(*args, **kwargs):
+        raise OSError("cleanup failed")
+
+    def on_notebook_start(**kwargs):
+        executor.on_notebook_start = None
+        seen["kc"] = executor.kc
+        executor.km.cleanup_resources = broken_cleanup_resources  # type:ignore
+        raise ValueError("start hook failed")
+
+    executor.on_notebook_start = on_notebook_start
+    with pytest.raises(ValueError):
+        executor.execute()
+    assert executor.km is None
+    assert executor.kc is None
+    assert not seen["kc"].channels_running
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+def _interrupt_next_shutdown(monkeypatch):
+    """Send SIGINT while the next shutdown is waiting, leaving its task unfinished."""
+    real = AsyncKernelManager.shutdown_kernel
+    seen: dict[str, Any] = {}
+
+    async def interrupted_shutdown(self, *args, **kwargs):
+        monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", real)
+        seen["release"] = asyncio.Event()
+        seen["task"] = asyncio.current_task()
+        main = threading.main_thread().ident
+        # delivered while the event loop is waiting, as Ctrl-C would be
+        threading.Timer(0.5, signal.pthread_kill, (main, signal.SIGINT)).start()
+        await seen["release"].wait()
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", interrupted_shutdown)
+    return seen
+
+
+def _resume(seen):
+    """Let an abandoned shutdown, and whatever awaited it, run to completion."""
+
+    async def resume():
+        seen["release"].set()
+        await seen["task"]
+
+    run_sync(resume)()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT to this thread")
+def test_interrupt_while_stopping_keeps_the_kernel_reachable(monkeypatch, kernel_processes):
+    """A real interrupt through run_sync abandons the helper before its finally."""
+    executor = NotebookClient(_answer_notebook())
+    executor.create_kernel_manager()
+    executor.start_new_kernel()
+    km = executor.km
+    seen = _interrupt_next_shutdown(monkeypatch)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_sync(executor._async_cleanup_after_failed_start)()
+    assert not seen["task"].done()
+    assert executor.km is km
+    assert executor._unstopped_km is km
+    assert _live(kernel_processes)
+
+    run_sync(executor._async_stop_unstopped_kernel)()
+    assert executor.km is None
+    assert not _live(kernel_processes)
+
+    # the abandoned helper resumes later and must leave a newer manager alone
+    replacement = AsyncKernelManager()
+    executor.km = replacement
+    cleaned = []
+
+    async def recording_cleanup():
+        cleaned.append(executor.km)
+
+    executor._async_cleanup_kernel = recording_cleanup  # type:ignore[method-assign]
+
+    _resume(seen)
+    assert executor.km is replacement
+    assert cleaned == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT to this thread")
+@pytest.mark.parametrize("suspend_in", ["is_alive", "cleanup_resources", "stop_channels"])
+def test_resumed_cleanup_leaves_a_newer_manager_alone(monkeypatch, kernel_processes, suspend_in):
+    """A cleanup abandoned by an interrupt must not touch a manager created since."""
+    executor = NotebookClient(_answer_notebook())
+
+    def start():
+        executor.create_kernel_manager()
+        executor.start_new_kernel()
+        executor.start_new_kernel_client()
+        return executor.km, executor.kc
+
+    km, kc = start()
+    target = kc if suspend_in == "stop_channels" else km
+    real = getattr(target, suspend_in)
+    seen: dict[str, Any] = {}
+
+    async def interrupted(*args, **kwargs):
+        monkeypatch.setattr(target, suspend_in, real)
+        result = await ensure_async(real(*args, **kwargs))
+        seen["release"] = asyncio.Event()
+        seen["task"] = asyncio.current_task()
+        main = threading.main_thread().ident
+        threading.Timer(0.5, signal.pthread_kill, (main, signal.SIGINT)).start()
+        await seen["release"].wait()
+        return result
+
+    monkeypatch.setattr(target, suspend_in, interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        executor._cleanup_kernel()
+
+    newer_km, newer_kc = start()
+    _resume(seen)
+    assert executor.km is newer_km
+    assert executor.kc is newer_kc
+    assert newer_kc.channels_running
+    assert len(_live(kernel_processes)) == 1
+
+    executor._cleanup_kernel()
+    kc.stop_channels()
+    assert not _live(kernel_processes)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT to this thread")
+def test_resumed_stop_leaves_a_newer_stuck_kernel_recorded(monkeypatch, kernel_processes):
+    import atexit
+
+    handlers: list[Any] = []
+
+    def unregister(function):
+        handlers[:] = [handler for handler in handlers if handler != function]
+
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: handlers.append(fn))
+    monkeypatch.setattr(atexit, "unregister", unregister)
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+
+    def leave_a_kernel_stuck():
+        _fail_start_once(monkeypatch, "post_launch", {})
+        fault = _fail_shutdown(monkeypatch)
+        with pytest.raises(OSError, match="transient start failure"):
+            executor.execute()
+        assert fault["remaining"] == 0
+
+    leave_a_kernel_stuck()
+    seen = _interrupt_next_shutdown(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        run_sync(executor._async_stop_unstopped_kernel)()
+    run_sync(executor._async_stop_unstopped_kernel)()
+    assert not _live(kernel_processes)
+
+    leave_a_kernel_stuck()
+    newer = executor.km
+    handlers[:] = [executor._cleanup_kernel]
+    _resume(seen)
+    assert executor._unstopped_km is newer
+    assert handlers == [executor._cleanup_kernel]
+
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+def test_shutdown_that_leaves_the_kernel_running_is_reported(monkeypatch, kernel_processes):
+    executor = NotebookClient(_answer_notebook())
+    _fail_start_once(monkeypatch, "post_launch", {})
+    _fail_shutdown(monkeypatch)
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute()
+    km = executor.km
+    real = AsyncKernelManager.shutdown_kernel
+
+    async def does_nothing(self, *args, **kwargs):
+        pass
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", does_nothing)
+    with pytest.raises(RuntimeError, match="Could not stop"):
+        executor.execute()
+    assert executor.km is km
+    assert len(kernel_processes) == 1
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", real)
+    executor.execute()
+    assert not _live(kernel_processes)
+
+
+def test_cancelled_shutdown_keeps_the_kernel_reachable(monkeypatch, kernel_processes):
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    _fail_start_once(monkeypatch, "post_launch", {})
+    _fail_shutdown(monkeypatch, asyncio.CancelledError)
+
+    with pytest.raises(asyncio.CancelledError):
+        executor.execute()
+    assert executor.km is not None
+    assert _live(kernel_processes)
+
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+def test_shutdown_error_after_the_kernel_stopped_releases_the_manager(
+    monkeypatch, kernel_processes
+):
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    _fail_start_once(monkeypatch, "post_launch", {})
+    real = AsyncKernelManager.shutdown_kernel
+
+    async def stop_then_raise(self, *args, **kwargs):
+        monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", real)
+        await real(self, *args, **kwargs)
+        raise OSError("shutdown failed")
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", stop_then_raise)
+
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute()
+    assert executor.km is None
+    assert not _live(kernel_processes)
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+
+
+@pytest.mark.parametrize("recover", ["at_exit", "next_run"])
+def test_exit_handler_stays_while_a_kernel_is_unstopped(monkeypatch, kernel_processes, recover):
+    import atexit
+
+    handlers: list[Any] = []
+
+    def unregister(function):
+        handlers[:] = [handler for handler in handlers if handler != function]
+
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: handlers.append(fn))
+    monkeypatch.setattr(atexit, "unregister", unregister)
+    executor = NotebookClient(_answer_notebook())
+    _fail_start_once(monkeypatch, "post_launch", {})
+    _fail_shutdown(monkeypatch)
+
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute()
+    assert handlers == [executor._cleanup_kernel]
+
+    if recover == "at_exit":
+        handlers[0]()
+    else:
+        executor.execute()
+        assert handlers == []
+    assert not _live(kernel_processes)
+
+
+def test_failed_start_cleanup_leaves_a_replacement_manager_alone(monkeypatch, kernel_processes):
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    _fail_start_once(monkeypatch, "post_launch", {})
+    real = AsyncKernelManager.shutdown_kernel
+    replacement = AsyncKernelManager()
+
+    async def replace_manager(self, *args, **kwargs):
+        # recorded before the first await, so an interrupt cannot lose it
+        assert executor._unstopped_km is self
+        monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", real)
+        executor.km = replacement
+        await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncKernelManager, "shutdown_kernel", replace_manager)
+    cleanup = executor._async_cleanup_kernel
+    cleaned = []
+
+    async def recording_cleanup():
+        cleaned.append(executor.km)
+        await cleanup()
+
+    executor._async_cleanup_kernel = recording_cleanup  # type:ignore[method-assign]
+
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute()
+    assert executor.km is replacement
+    assert cleaned == []
+    executor.execute()
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+def test_borrowed_manager_left_unstopped_is_stopped_before_the_next_start(
+    monkeypatch, kernel_processes
+):
+    nb = _answer_notebook()
+    km = AsyncKernelManager()
+    executor = NotebookClient(nb, km=km)
+    _fail_start_once(monkeypatch, "post_launch", {})
+    _fail_shutdown(monkeypatch)
+
+    with pytest.raises(OSError, match="transient start failure"):
+        executor.execute(cleanup_kc=True)
+    assert executor.km is km
+    assert _live(kernel_processes)
+
+    executor.execute(cleanup_kc=True)
+    assert nb.cells[0].outputs[0].text == "42\n"
+    assert not _live(kernel_processes)
+
+
+@pytest.mark.parametrize("error_type", [OSError, asyncio.CancelledError])
+def test_manager_is_forgotten_when_cleanup_fails_after_stopping(monkeypatch, error_type):
+    """Cleanup may fail or be cancelled once the kernel is gone; the next run must work."""
+    nb = _answer_notebook()
+    executor = NotebookClient(nb)
+    seen: dict[str, Any] = {}
+    _fail_start_once(monkeypatch, "post_launch", seen)
+    cleanup = executor._async_cleanup_kernel
+
+    async def cleanup_then_fail():
+        executor._async_cleanup_kernel = cleanup  # type:ignore[method-assign]
+        await cleanup()
+        raise error_type
+
+    executor._async_cleanup_kernel = cleanup_then_fail  # type:ignore[method-assign]
+    expected = OSError if error_type is OSError else asyncio.CancelledError
+    try:
+        with pytest.raises(expected):
+            executor.execute()
+        assert seen["process"].poll() is not None
+        assert executor.km is None
+        executor.execute()
+        assert nb.cells[0].outputs[0].text == "42\n"
+    finally:
+        _reap(seen)
 
 
 class TestExecute(NBClientTestsBase):
