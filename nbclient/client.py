@@ -458,6 +458,10 @@ class NotebookClient(LoggingConfigurable):
         self.km: KernelManager | None = km
         self.owns_km: bool = km is None  # whether the NotebookClient owns the kernel manager
         self.kc: KernelClient | None = None
+        # a manager whose kernel a failed start could not stop
+        self._unstopped_km: KernelManager | None = None
+        # the tasks starting a kernel or client, collected only during ``setup_kernel``
+        self._start_tasks: list[asyncio.Task[t.Any] | None] | None = None
         self.reset_execution_trackers()
         self.widget_registry: dict[str, dict[str, t.Any]] = {
             "@jupyter-widgets/output": {"OutputModel": OutputWidget}
@@ -502,24 +506,113 @@ class NotebookClient(LoggingConfigurable):
 
     async def _async_cleanup_kernel(self) -> None:
         assert self.km is not None
+        # a cleanup abandoned by an interrupt can resume after self.km was replaced
+        km = self.km
         now = self.shutdown_kernel == "immediate"
         try:
             # Queue the manager to kill the process, and recover gracefully if it's already dead.
-            if await ensure_async(self.km.is_alive()):
-                await ensure_async(self.km.shutdown_kernel(now=now))
+            if await ensure_async(km.is_alive()):
+                await ensure_async(km.shutdown_kernel(now=now))
         except RuntimeError as e:
             # The error isn't specialized, so we have to check the message
             if "No kernel is running!" not in str(e):
                 raise
         finally:
             # Remove any state left over even if we failed to stop the kernel
-            await ensure_async(self.km.cleanup_resources())
-            if getattr(self, "kc", None) and self.kc is not None:
+            await ensure_async(km.cleanup_resources())
+            if self.km is km and getattr(self, "kc", None) and self.kc is not None:
                 await ensure_async(self.kc.stop_channels())  # type:ignore[func-returns-value]
-                self.kc = None
-                self.km = None
+                if self.km is km:
+                    self.kc = None
+                    self.km = None
 
     _cleanup_kernel = run_sync(_async_cleanup_kernel)
+
+    async def _async_is_running(self, km: KernelManager) -> bool:
+        return bool(km.has_kernel and await ensure_async(km.is_alive()))
+
+    async def _async_release_kernel(self, km: KernelManager) -> None:
+        """Release and forget a manager that has no running kernel."""
+        try:
+            await self._async_cleanup_kernel()
+        finally:
+            if self.km is km:
+                self.km = None
+                # A client kept after a failed cleanup would be reused against
+                # the next manager's kernel.
+                if self.kc is not None:
+                    kc, self.kc = self.kc, None
+                    try:
+                        await ensure_async(kc.stop_channels())  # type:ignore[func-returns-value]
+                    except Exception:
+                        self.log.exception("Error while stopping the kernel client")
+            if self._unstopped_km is km:
+                self._unstopped_km = None
+
+    async def _async_cleanup_after_failed_start(self) -> None:
+        """Shut down after a failed start without stranding a kernel that will not stop.
+
+        The manager is released only once no kernel is running: releasing it
+        deletes its connection file and closes its ZMQ context, after which the
+        kernel may be impossible to reach.
+        """
+        km = self.km
+        if km is None:  # the kernel client startup already cleaned up
+            return
+        # Recorded before the first await, as an interrupt can abandon this coroutine.
+        self._unstopped_km = km
+        try:
+            if await self._async_is_running(km):
+                await ensure_async(km.shutdown_kernel(now=self.shutdown_kernel == "immediate"))
+        finally:
+            running = await self._async_is_running(km)
+            # an abandoned coroutine can resume after the manager was replaced
+            if self.km is km:
+                if not running:
+                    await self._async_release_kernel(km)
+                elif self.kc is not None:
+                    kc, self.kc = self.kc, None
+                    await ensure_async(kc.stop_channels())  # type:ignore[func-returns-value]
+
+    async def _async_stop_unstopped_kernel(self) -> None:
+        """Stop a kernel that a failed start left running, before starting another.
+
+        Raises if it still cannot be stopped, keeping the manager to try again.
+        """
+        km = self._unstopped_km
+        if km is None:
+            return
+        if km is self.km:
+            try:
+                if await self._async_is_running(km):
+                    await ensure_async(km.shutdown_kernel(now=True))
+            except Exception:
+                if await self._async_is_running(km):
+                    raise
+                self.log.exception("Error while stopping the kernel left by a failed start")
+            if await self._async_is_running(km):
+                msg = "Could not stop the kernel left running by a failed start"
+                raise RuntimeError(msg)
+        # a stop resumed after an interrupt may find a newer kernel recorded
+        if self._unstopped_km is not km:
+            return
+        atexit.unregister(self._cleanup_kernel)
+        if self.km is km:
+            await self._async_release_kernel(km)
+        else:  # the caller replaced the manager, which is then theirs
+            self._unstopped_km = None
+
+    async def _async_cancel_abandoned_start(self) -> None:
+        """Cancel a start that an interrupt left pending on the event loop.
+
+        It would otherwise resume during a later call, after the cleanup, and could
+        launch a kernel that nothing refers to.
+        """
+        pending = [task for task in self._start_tasks or [] if task and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending)
 
     async def async_start_new_kernel(self, **kwargs: t.Any) -> None:
         """Creates a new kernel.
@@ -531,6 +624,8 @@ class NotebookClient(LoggingConfigurable):
             that defaults to AsyncKernelManager, this will likely include options
             accepted by ``AsyncKernelManager.start_kernel()``, which includes ``cwd``.
         """
+        if self._start_tasks is not None:
+            self._start_tasks.append(asyncio.current_task())
         assert self.km is not None
         resource_path = self.resources.get("metadata", {}).get("path") or None
         if resource_path and "cwd" not in kwargs:
@@ -559,6 +654,8 @@ class NotebookClient(LoggingConfigurable):
         kc : KernelClient
             Kernel client as created by the kernel manager ``km``.
         """
+        if self._start_tasks is not None:
+            self._start_tasks.append(asyncio.current_task())
         assert self.km is not None
         try:
             self.kc = self.km.client()
@@ -593,14 +690,30 @@ class NotebookClient(LoggingConfigurable):
         cleanup_kc = kwargs.pop("cleanup_kc", self.owns_km)
 
         # Can't use run_until_complete on an asynccontextmanager function :(
+        run_sync(self._async_stop_unstopped_kernel)()
         if self.km is None:
             self.km = self.create_kernel_manager()
 
-        if not self.km.has_kernel:
-            self.start_new_kernel(**kwargs)
+        self._start_tasks = []
+        try:
+            if not self.km.has_kernel:
+                self.start_new_kernel(**kwargs)
 
-        if self.kc is None:
-            self.start_new_kernel_client()
+            if self.kc is None:
+                self.start_new_kernel_client()
+        except BaseException:
+            # Starting failed (including in the ``on_notebook_start`` hook, or by
+            # an interrupt), so the body never runs. Honor ``cleanup_kc`` like the
+            # normal exit does, and keep the original error.
+            if cleanup_kc:
+                try:
+                    run_sync(self._async_cancel_abandoned_start)()
+                    run_sync(self._async_cleanup_after_failed_start)()
+                except Exception:
+                    self.log.exception("Error while cleaning up after a failed kernel start")
+            raise
+        finally:
+            self._start_tasks = None
 
         try:
             yield
@@ -623,6 +736,7 @@ class NotebookClient(LoggingConfigurable):
         # by default, cleanup the kernel client if we own the kernel manager
         # and keep it alive if we don't
         cleanup_kc = kwargs.pop("cleanup_kc", self.owns_km)
+        await self._async_stop_unstopped_kernel()
         if self.km is None:
             self.km = self.create_kernel_manager()
 
@@ -644,11 +758,37 @@ class NotebookClient(LoggingConfigurable):
             # RuntimeError: Raised when add_signal_handler is called outside the main thread
             pass
 
-        if not self.km.has_kernel:
-            await self.async_start_new_kernel(**kwargs)
+        def release_process_handlers() -> None:
+            # a kernel that could not be stopped gets another attempt at exit
+            if self._unstopped_km is None:
+                atexit.unregister(self._cleanup_kernel)
+            try:
+                loop.remove_signal_handler(signal.SIGINT)
+                loop.remove_signal_handler(signal.SIGTERM)
+            except RuntimeError:
+                pass
 
-        if self.kc is None:
-            await self.async_start_new_kernel_client()
+        try:
+            if not self.km.has_kernel:
+                await self.async_start_new_kernel(**kwargs)
+
+            if self.kc is None:
+                await self.async_start_new_kernel_client()
+        except BaseException:
+            # Starting failed (including in the ``on_notebook_start`` hook), so the
+            # body below never runs. Release what was acquired here, honoring
+            # ``cleanup_kc`` like the normal exit does, and keep the original error.
+            # A failure while cleaning up is logged rather than raised, but a
+            # cancellation (``BaseException``) is deliberately not swallowed: it
+            # propagates, and the process handlers are released either way.
+            try:
+                if cleanup_kc:
+                    await self._async_cleanup_after_failed_start()
+            except Exception:
+                self.log.exception("Error while cleaning up after a failed kernel start")
+            finally:
+                release_process_handlers()
+            raise
 
         try:
             yield
@@ -659,12 +799,7 @@ class NotebookClient(LoggingConfigurable):
             if cleanup_kc:
                 await self._async_cleanup_kernel()
             await run_hook(self.on_notebook_complete, notebook=self.nb)
-            atexit.unregister(self._cleanup_kernel)
-            try:
-                loop.remove_signal_handler(signal.SIGINT)
-                loop.remove_signal_handler(signal.SIGTERM)
-            except RuntimeError:
-                pass
+            release_process_handlers()
 
     async def async_execute(self, reset_kc: bool = False, **kwargs: t.Any) -> NotebookNode:
         """
@@ -686,7 +821,8 @@ class NotebookClient(LoggingConfigurable):
         nb : NotebookNode
             The executed notebook.
         """
-        if reset_kc and self.owns_km:
+        await self._async_stop_unstopped_kernel()
+        if reset_kc and self.owns_km and self.km is not None:
             await self._async_cleanup_kernel()
         self.reset_execution_trackers()
 
