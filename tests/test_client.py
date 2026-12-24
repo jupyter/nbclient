@@ -1611,6 +1611,53 @@ class TestRunCell(NBClientTestsBase):
 
     @prepare_cell_mocks(
         {
+            "msg_type": "stream",
+            "header": {"msg_type": "stream"},
+            "content": {"name": "stdout", "text": "first"},
+        },
+        {
+            "msg_type": "stream",
+            "header": {"msg_type": "stream"},
+            "content": {"name": "stdout", "text": "second"},
+        },
+        {
+            "msg_type": "display_data",
+            "header": {"msg_type": "display_data"},
+            "content": {
+                "transient": {"display_id": "progress"},
+                "data": {"text/plain": "running"},
+                "metadata": {},
+            },
+        },
+        {
+            "msg_type": "display_data",
+            "header": {"msg_type": "display_data"},
+            "content": {"data": {"text/plain": "unrelated"}, "metadata": {}},
+        },
+    )
+    def test_update_display_after_coalescing_streams(self, executor, cell_mock, message_mock):
+        executor.coalesce_streams = True
+        executor.execute_cell(cell_mock, 0)
+        update = {
+            "msg_type": "update_display_data",
+            "header": {"msg_type": "update_display_data"},
+            "content": {
+                "transient": {"display_id": "progress"},
+                "data": {"text/plain": "done"},
+                "metadata": {"updated": True},
+            },
+        }
+        executor.process_message(update, nbformat.v4.new_code_cell(), 1)
+
+        stream, progress, other = cell_mock.outputs
+        assert stream.text == "firstsecond"
+        assert progress.data == {"text/plain": "done"}
+        assert progress.metadata == {"updated": True}
+        assert other.data == {"text/plain": "unrelated"}
+        assert other.metadata == {}
+
+    @prepare_cell_mocks(
+        {
             "msg_type": "error",
             "header": {"msg_type": "error"},
             "content": {"ename": "foo", "evalue": "bar", "traceback": ["Boom"]},

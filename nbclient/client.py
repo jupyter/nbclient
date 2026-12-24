@@ -1025,7 +1025,8 @@ class NotebookClient(LoggingConfigurable):
         if self.coalesce_streams and cell.outputs:
             new_outputs = []
             streams: dict[str, NotebookNode] = {}
-            for output in cell.outputs:
+            moved_outputs = {}
+            for index, output in enumerate(cell.outputs):
                 if output["output_type"] == "stream":
                     if output["name"] in streams:
                         streams[output["name"]]["text"] += output["text"]
@@ -1033,7 +1034,17 @@ class NotebookClient(LoggingConfigurable):
                         new_outputs.append(output)
                         streams[output["name"]] = output
                 else:
+                    if index != len(new_outputs):
+                        moved_outputs[index] = len(new_outputs)
                     new_outputs.append(output)
+
+            # Later cells can update displays that shifted when streams merged.
+            if moved_outputs:
+                for cell_map in self._display_id_map.values():
+                    if cell_index in cell_map:
+                        cell_map[cell_index] = [
+                            moved_outputs.get(i, i) for i in cell_map[cell_index]
+                        ]
 
             # process \r and \b characters
             for output in streams.values():
