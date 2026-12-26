@@ -153,6 +153,18 @@ def test_output(input_names, relative, output_base, jupyterapp, client, reader, 
     ]
 
 
+@pytest.mark.parametrize("output_base", ["{notebook_name}-run", "{notebook_name}-run.ipynb"])
+def test_dotted_stems(tmp_path, output_base, jupyterapp, client, reader, writer, path_open):
+    paths = [tmp_path / "report.v1.ipynb", tmp_path / "report.v2.ipynb"]
+    app = NbClientApp(notebooks=[str(p) for p in paths], output_base=output_base)
+    app.initialize()
+
+    assert writer.mock_calls == [
+        call("nb", tmp_path / "report.v1-run.ipynb"),
+        call("nb", tmp_path / "report.v2-run.ipynb"),
+    ]
+
+
 def test_bad_output_dir(jupyterapp, client, reader, writer, path_open):
     input_names = ["Other Comms"]
     output_base = "thing/thing"
