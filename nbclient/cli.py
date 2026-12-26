@@ -186,9 +186,10 @@ class NbClientApp(JupyterApp):
         if self.inplace:
             output_path = input_path
         elif self.output_base:
-            output_path = input_path.parent.joinpath(
-                self.output_base.format(notebook_name=input_path.with_suffix("").name)
-            ).with_suffix(".ipynb")
+            output_name = self.output_base.format(notebook_name=input_path.stem)
+            if not output_name.endswith(".ipynb"):
+                output_name += ".ipynb"
+            output_path = input_path.parent / output_name
         else:
             output_path = None
 
