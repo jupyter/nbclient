@@ -35,7 +35,10 @@ class OutputWidget:
             self.outputs = []
             # sync back the state to the kernel
             self.sync_state()
-            if hasattr(self.executor, "widget_state"):
+            if (
+                hasattr(self.executor, "widget_state")
+                and self.comm_id in self.executor.widget_state
+            ):
                 # sync the state to the nbconvert state as well, since that is used for testing
                 self.executor.widget_state[self.comm_id]["outputs"] = self.outputs
 
@@ -95,7 +98,7 @@ class OutputWidget:
         else:
             self.outputs.append(output)
         self.sync_state()
-        if hasattr(self.executor, "widget_state"):
+        if hasattr(self.executor, "widget_state") and self.comm_id in self.executor.widget_state:
             # sync the state to the nbconvert state as well, since that is used for testing
             self.executor.widget_state[self.comm_id]["outputs"] = self.outputs
 

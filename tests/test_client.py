@@ -1910,3 +1910,49 @@ class TestRunCell(NBClientTestsBase):
             {"output_type": "stream", "name": "stdout", "text": "foo1foo2"},
             {"output_type": "stream", "name": "stderr", "text": "bar1bar2"},
         ]
+
+    def test_output_widget_without_store_widget_state(self):
+        nb = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("1")])
+        client = NotebookClient(nb, store_widget_state=False)
+        client.reset_execution_trackers()
+        client.kc = MagicMock()
+        client.kc.session.msg.return_value = {}
+
+        client.handle_comm_msg(
+            [],
+            {
+                "msg_type": "comm_open",
+                "content": {
+                    "comm_id": "c1",
+                    "target_name": "jupyter.widget",
+                    "data": {
+                        "state": {
+                            "_model_module": "@jupyter-widgets/output",
+                            "_model_name": "OutputModel",
+                            "outputs": [],
+                        }
+                    },
+                },
+            },
+            0,
+        )
+        assert "c1" not in client.widget_state
+        widget = client.comm_objects["c1"]
+
+        widget.output(
+            [],
+            {
+                "msg_type": "stream",
+                "header": {"msg_type": "stream"},
+                "parent_header": {},
+                "content": {"name": "stdout", "text": "hello"},
+            },
+            None,
+            0,
+        )
+        assert widget.outputs == [{"output_type": "stream", "name": "stdout", "text": "hello"}]
+        assert "c1" not in client.widget_state
+
+        widget.clear_output([], {"parent_header": {}, "content": {"wait": False}}, 0)
+        assert widget.outputs == []
+        assert "c1" not in client.widget_state
