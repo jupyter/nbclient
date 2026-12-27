@@ -22,7 +22,6 @@ from traitlets import Any, Bool, Callable, Dict, Enum, Integer, List, Type, Unic
 from traitlets.config.configurable import LoggingConfigurable
 
 from .exceptions import (
-    CellControlSignal,
     CellExecutionComplete,
     CellExecutionError,
     CellTimeoutError,
