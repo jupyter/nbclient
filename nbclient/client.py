@@ -1005,16 +1005,21 @@ class NotebookClient(LoggingConfigurable):
             exec_reply = await self.task_poll_for_reply
         except asyncio.CancelledError:
             # can only be cancelled by task_poll_kernel_alive when the kernel is dead
-            task_poll_output_msg.cancel()
+            if not task_poll_output_msg.done():
+                task_poll_output_msg.cancel()
+                await asyncio.gather(task_poll_output_msg, return_exceptions=True)
             raise DeadKernelError("Kernel died") from None
-        except Exception as e:
-            # Best effort to cancel request if it hasn't been resolved
-            try:
-                # Check if the task_poll_output is doing the raising for us
-                if not isinstance(e, CellControlSignal):
-                    task_poll_output_msg.cancel()
-            finally:
-                raise
+        except Exception:
+            # Cancel helper polling tasks and drain cancellation so no orphaned
+            # IOPub reader remains active (including on CellTimeoutError).
+            pending = [
+                task for task in (task_poll_output_msg, task_poll_kernel_alive) if not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
 
         if execution_count:
             cell["execution_count"] = execution_count

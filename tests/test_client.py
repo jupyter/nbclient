@@ -1910,3 +1910,24 @@ class TestRunCell(NBClientTestsBase):
             {"output_type": "stream", "name": "stdout", "text": "foo1foo2"},
             {"output_type": "stream", "name": "stderr", "text": "bar1bar2"},
         ]
+
+    def test_timeout_cancels_poll_output_task(self):
+        from nbclient.exceptions import CellTimeoutError
+
+        nb = nbformat.v4.new_notebook(
+            cells=[nbformat.v4.new_code_cell("import time; time.sleep(4)")]
+        )
+        client = NotebookClient(nb, timeout=1)
+
+        async def run():
+            async with client.async_setup_kernel():
+                with pytest.raises(CellTimeoutError):
+                    await client.async_execute_cell(nb.cells[0], 0)
+                leaked = [
+                    t
+                    for t in asyncio.all_tasks()
+                    if "_async_poll_output_msg" in repr(t.get_coro()) and not t.done()
+                ]
+                assert not leaked
+
+        asyncio.run(run())
