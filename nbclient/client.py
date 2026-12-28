@@ -1100,6 +1100,12 @@ class NotebookClient(LoggingConfigurable):
         content = msg["content"]
         self.log.debug("content: %s", content)
 
+        # Some kernels send output metadata as None; nbformat requires a mapping.
+        if msg_type in {"display_data", "execute_result", "update_display_data"} and (
+            content.get("metadata") is None
+        ):
+            content["metadata"] = {}
+
         # while it's tempting to go for a more concise
         # display_id = content.get("transient", {}).get("display_id", None)
         # this breaks if transient is explicitly set to None
