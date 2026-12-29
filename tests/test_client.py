@@ -30,6 +30,7 @@ from traitlets import TraitError
 
 from nbclient import NotebookClient, execute
 from nbclient.exceptions import CellExecutionError
+from nbclient.output_widget import OutputWidget
 
 from .base import NBClientTestsBase
 
@@ -1910,3 +1911,12 @@ class TestRunCell(NBClientTestsBase):
             {"output_type": "stream", "name": "stdout", "text": "foo1foo2"},
             {"output_type": "stream", "name": "stderr", "text": "bar1bar2"},
         ]
+
+
+def test_output_widget_repeated_state():
+    executor = Mock()
+    widget = OutputWidget("id", {"outputs": []}, Mock(), executor)
+    for msg_id in ("", "parent", "parent", "", ""):
+        widget.set_state({"msg_id": msg_id})
+    executor.register_output_hook.assert_called_once_with("parent", widget)
+    executor.remove_output_hook.assert_called_once_with("parent", widget)
