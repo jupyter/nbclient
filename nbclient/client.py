@@ -870,18 +870,22 @@ class NotebookClient(LoggingConfigurable):
         assert self.kc is not None
         # wait for finish, with timeout
         timeout = self._get_timeout(cell)
-        cummulative_time = 0
+        # Replies to other requests consume the same timeout as empty polls.
+        started = monotonic()
         while True:
+            wait = float(self.shell_timeout_interval)
+            if timeout is not None:
+                remaining = timeout - (monotonic() - started)
+                if remaining <= 0:
+                    await self._async_handle_timeout(timeout, cell)
+                    break
+                wait = min(wait, remaining)
             try:
                 msg: dict[str, t.Any] = await ensure_async(
-                    self.kc.shell_channel.get_msg(timeout=self.shell_timeout_interval)
+                    self.kc.shell_channel.get_msg(timeout=wait)
                 )
             except Empty:
                 await self._async_check_alive()
-                cummulative_time += self.shell_timeout_interval
-                if timeout and cummulative_time > timeout:
-                    await self._async_handle_timeout(timeout, cell)
-                    break
             else:
                 if msg["parent_header"].get("msg_id") == msg_id:
                     return msg

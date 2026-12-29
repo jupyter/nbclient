@@ -478,6 +478,58 @@ def test_many_async_parallel_notebooks(capfd):
     assert filter_messages_on_error_output(captured.err) == ""
 
 
+@pytest.mark.asyncio
+async def test_wait_for_reply_bounds_poll_after_unrelated_messages(monkeypatch):
+    client = NotebookClient(nbformat.v4.new_notebook(), timeout=3, shell_timeout_interval=2)
+    client.kc = MagicMock()
+    elapsed = 0
+    waits = []
+    monkeypatch.setattr("nbclient.client.monotonic", lambda: elapsed)
+
+    async def get_msg(timeout):
+        nonlocal elapsed
+        waits.append(timeout)
+        if len(waits) > 2:
+            pytest.fail("kept polling after the timeout")
+        elapsed += min(timeout, 2)
+        return {"parent_header": {"msg_id": "unrelated"}}
+
+    client.kc.shell_channel.get_msg = get_msg
+    with pytest.raises(TimeoutError, match="Cell execution timed out"):
+        await client.async_wait_for_reply("wanted", nbformat.v4.new_code_cell("pass"))
+    assert waits == [2, 1]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_reply_checks_liveness_after_short_poll(monkeypatch):
+    client = NotebookClient(nbformat.v4.new_notebook(), timeout=1, shell_timeout_interval=5)
+    client.kc = MagicMock()
+    elapsed = 0
+    monkeypatch.setattr("nbclient.client.monotonic", lambda: elapsed)
+
+    async def get_msg(timeout):
+        nonlocal elapsed
+        elapsed += timeout
+        raise Empty
+
+    client.kc.shell_channel.get_msg = get_msg
+    client.kc.is_alive.return_value = True
+    with pytest.raises(TimeoutError, match="Cell execution timed out"):
+        await client.async_wait_for_reply("wanted", nbformat.v4.new_code_cell("pass"))
+    assert elapsed == 1
+    client.kc.is_alive.assert_called_once()
+
+
+@pytest.mark.parametrize("timeout", [None, -1, 10])
+@pytest.mark.asyncio
+async def test_wait_for_reply_ignores_unrelated_messages(timeout):
+    client = NotebookClient(nbformat.v4.new_notebook(), timeout=timeout)
+    client.kc = MagicMock()
+    reply = {"parent_header": {"msg_id": "wanted"}}
+    client.kc.shell_channel.get_msg.side_effect = [{"parent_header": {}}, reply]
+    assert await client.async_wait_for_reply("wanted") == reply
+
+
 def test_execution_timing():
     """Compare the execution timing information stored in the cell with the
     actual time it took to run the cell. Also check for the cell timing string
