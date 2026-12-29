@@ -17,6 +17,7 @@ class OutputWidget:
         self, comm_id: str, state: dict[str, Any], kernel_client: KernelClient, executor: Any
     ) -> None:
         """Initialize the widget."""
+        self.msg_id: str | None = None
         self.comm_id: str = comm_id
         self.state: dict[str, Any] = state
         self.kernel_client: KernelClient = kernel_client
@@ -103,12 +104,13 @@ class OutputWidget:
         """Set the state."""
         if "msg_id" in state:
             msg_id = state.get("msg_id")
+            if msg_id == self.msg_id:
+                return
+            if self.msg_id:
+                self.executor.remove_output_hook(self.msg_id, self)
             if msg_id:
                 self.executor.register_output_hook(msg_id, self)
-                self.msg_id = msg_id
-            else:
-                self.executor.remove_output_hook(self.msg_id, self)
-                self.msg_id = msg_id
+            self.msg_id = msg_id
 
     def handle_msg(self, msg: dict[str, Any]) -> None:
         """Handle a message."""
