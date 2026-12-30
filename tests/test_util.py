@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import tornado
+from jupyter_core.utils import ensure_event_loop
 
 from nbclient.util import run_hook, run_sync
 
@@ -22,13 +23,22 @@ def test_nested_asyncio_with_existing_ioloop():
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    event_loop = loop.run_until_complete(_test())
-    assert event_loop is loop
+    try:
+        event_loop = loop.run_until_complete(_test())
+        assert event_loop is loop
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
 
 
 def test_nested_asyncio_with_no_ioloop():
     asyncio.set_event_loop(None)
-    assert some_async_function() == 42
+    try:
+        assert some_async_function() == 42
+    finally:
+        # run_sync creates (and caches) an event loop on this thread.
+        ensure_event_loop().close()
+        asyncio.set_event_loop(None)
 
 
 def test_nested_asyncio_with_tornado():
@@ -52,7 +62,12 @@ def test_nested_asyncio_with_tornado():
         assert await some_async_function() == 42
         assert some_sync_function() == 42
 
-    ioloop.run_sync(run)
+    try:
+        ioloop.run_sync(run)
+    finally:
+        # Closing Tornado's IOLoop also closes its asyncio event loop.
+        ioloop.close()
+        asyncio.set_event_loop(None)
 
 
 @pytest.mark.asyncio
