@@ -97,10 +97,42 @@ def make_future(obj: Any) -> asyncio.Future[Any]:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    future: asyncio.Future[Any] = asyncio.Future(loop=loop)
+        try:
+            future: asyncio.Future[Any] = loop.create_future()
+            future.set_result(obj)
+            return future
+        finally:
+            # Only the helper owns this loop. A completed Future can be
+            # awaited later without running the loop it was created on.
+            loop.close()
+    future = loop.create_future()
     future.set_result(obj)
     return future
+
+
+def test_make_future_without_running_loop():
+    future = make_future(42)
+    try:
+        assert future.result() == 42
+        assert future.get_loop().is_closed()
+    finally:
+        # Avoid leaking a loop on test failure, too.
+        future.get_loop().close()
+        asyncio.set_event_loop(None)
+
+    async def consume():
+        assert await future == 42
+
+    asyncio.run(consume())
+
+
+@pytest.mark.asyncio
+async def test_make_future_with_running_loop():
+    loop = asyncio.get_running_loop()
+    future = make_future(42)
+    assert future.get_loop() is loop
+    assert not loop.is_closed()
+    assert await future == 42
 
 
 def normalize_base64(b64_text):
