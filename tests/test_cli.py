@@ -153,6 +153,21 @@ def test_output(input_names, relative, output_base, jupyterapp, client, reader, 
     ]
 
 
+@pytest.mark.parametrize(
+    ("notebooks", "output_base"),
+    [
+        (["input.ipynb"], "copy"),
+        (["first.ipynb", "second.ipynb"], "{notebook_name}-copy"),
+    ],
+)
+def test_conflicting_output_options(jupyterapp, notebooks, output_base):
+    app = NbClientApp(notebooks=notebooks, inplace=True, output_base=output_base)
+    with patch.object(app, "run_notebook") as run:
+        with pytest.raises(ValueError, match="--inplace and --output"):
+            app.initialize()
+        run.assert_not_called()
+
+
 def test_bad_output_dir(jupyterapp, client, reader, writer, path_open):
     input_names = ["Other Comms"]
     output_base = "thing/thing"
