@@ -147,6 +147,10 @@ class NbClientApp(JupyterApp):
         if not self.notebooks:
             sys.exit(-1)
 
+        if self.inplace and self.output_base:
+            msg = "--inplace and --output cannot be used together"
+            raise ValueError(msg)
+
         # If output, must have single notebook
         if len(self.notebooks) > 1 and self.output_base is not None:
             if "{notebook_name}" not in self.output_base:
