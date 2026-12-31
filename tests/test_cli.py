@@ -153,6 +153,12 @@ def test_output(input_names, relative, output_base, jupyterapp, client, reader, 
     ]
 
 
+def test_conflicting_output_options(jupyterapp):
+    app = NbClientApp(notebooks=["input.ipynb"], inplace=True, output_base="copy")
+    with pytest.raises(ValueError, match="--inplace and --output"):
+        app.initialize()
+
+
 def test_bad_output_dir(jupyterapp, client, reader, writer, path_open):
     input_names = ["Other Comms"]
     output_base = "thing/thing"
