@@ -31,7 +31,7 @@ class CellTimeoutError(TimeoutError, CellControlSignal):
             src = (
                 cell.source
                 if len(src_by_lines) < 11
-                else f"{src_by_lines[:5]}\n...\n{src_by_lines[-5:]}"
+                else "\n".join(src_by_lines[:5]) + "\n...\n" + "\n".join(src_by_lines[-5:])
             )
         else:
             src = "Cell contents not found."
